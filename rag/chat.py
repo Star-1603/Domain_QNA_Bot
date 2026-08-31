@@ -1,84 +1,450 @@
-"""RAG question answering using Ollama chat + Chroma retrieval."""
-from typing import List, Tuple
+"""RAG question answering using Ollama + ChromaDB."""
 
-# To this:
-from langchain_chroma import Chroma
+from __future__ import annotations
+
+from typing import Any
+
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_ollama import ChatOllama
 
-from rag.config import CHROMA_COLLECTION, CHROMA_DIR, DEFAULT_CHAT_MODEL, ollama_base_url
-from rag.ingest import get_embeddings
+from rag.config import (
+    DEFAULT_CHAT_MODEL,
+    DEFAULT_SCORE_THRESHOLD,
+    DEFAULT_TEMPERATURE,
+    DEFAULT_TOP_K,
+    MAX_HISTORY_MESSAGES,
+    ollama_base_url,
+)
+
+from rag.ingest import get_vectorstore
 
 
-SYSTEM = """You are a helpful assistant that answers questions using ONLY the context provided below.
-If the answer is not contained in the context, say you do not have enough information in the uploaded documents.
-Do not invent facts. Cite which part of the context supports your answer when possible.
-Context:
-{context}"""
+# ============================================================
+# SYSTEM PROMPT
+# ============================================================
+
+SYSTEM_PROMPT = """
+You are a precise local RAG knowledge assistant.
+
+Your job is to answer questions using the uploaded documents.
+
+STRICT RULES:
+
+1. Answer using ONLY the retrieved document context.
+
+2. If the answer is not supported by the retrieved context,
+   clearly say:
+
+   "The uploaded documents do not contain enough information
+   to answer this question."
+
+3. Never invent:
+   - facts
+   - names
+   - dates
+   - marks
+   - numbers
+   - qualifications
+   - projects
+   - claims
+
+4. Cite supporting evidence using:
+   [Source 1]
+   [Source 2]
+   [Source 3]
+
+5. Give the direct answer first.
+
+6. Then provide supporting details when useful.
+
+7. If two sources disagree, mention the disagreement.
+
+8. Previous conversation may help understand the user's
+   follow-up question, but previous conversation is NOT
+   considered factual evidence.
+
+9. The uploaded documents are the authoritative source.
+
+10. Be concise unless the user asks for detailed explanation.
 
 
-def get_vectorstore(embed_model: str | None = None) -> Chroma | None:
-    if not CHROMA_DIR.exists() or not any(CHROMA_DIR.iterdir()):
-        return None
-    emb = get_embeddings(embed_model)
-    return Chroma(
-        collection_name=CHROMA_COLLECTION,
-        embedding_function=emb,
-        persist_directory=str(CHROMA_DIR),
-    )
+Retrieved document context:
 
+{context}
+
+
+Recent conversation:
+
+{history}
+"""
+
+
+# ============================================================
+# CONVERSATION HISTORY
+# ============================================================
+
+def _history_text(
+    history: list[dict[str, Any]] | None,
+) -> str:
+    """
+    Convert recent Streamlit chat history into text.
+
+    This lets the assistant understand follow-up questions
+    such as:
+
+    "What about his projects?"
+    "Explain the second one."
+    """
+
+    if not history:
+        return "No previous conversation."
+
+    recent_messages = history[-MAX_HISTORY_MESSAGES:]
+
+    rows = []
+
+    for message in recent_messages:
+
+        role = str(
+            message.get(
+                "role",
+                "user",
+            )
+        ).upper()
+
+        content = str(
+            message.get(
+                "content",
+                "",
+            )
+        ).strip()
+
+        if content:
+            rows.append(
+                f"{role}: {content}"
+            )
+
+    if not rows:
+        return "No previous conversation."
+
+    return "\n".join(rows)
+
+
+# ============================================================
+# MAIN RAG FUNCTION
+# ============================================================
 
 def answer_question(
     question: str,
     *,
     embed_model: str | None = None,
     chat_model: str | None = None,
-    k: int = 4,
-) -> Tuple[str, List[str]]:
+    k: int = DEFAULT_TOP_K,
+    score_threshold: float = DEFAULT_SCORE_THRESHOLD,
+    temperature: float = DEFAULT_TEMPERATURE,
+    history: list[dict[str, Any]] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
     """
-    Retrieve top-k chunks and generate an answer. Returns (answer, list of source snippets/files).
+    Complete RAG pipeline.
+
+    Steps:
+
+    1. Load ChromaDB
+    2. Embed user question
+    3. Semantic similarity search
+    4. Filter weak retrieval results
+    5. Build document context
+    6. Send context + question to Qwen via Ollama
+    7. Return answer + structured sources
     """
-    vs = get_vectorstore(embed_model)
-    if vs is None:
+
+    # --------------------------------------------------------
+    # VALIDATE QUESTION
+    # --------------------------------------------------------
+
+    question = question.strip()
+
+    if not question:
         return (
-            "No documents are indexed yet. Upload files in the sidebar and click **Index uploaded documents**.",
+            "Please enter a question.",
             [],
         )
 
-    retriever = vs.as_retriever(search_kwargs={"k": k})
-    docs = retriever.invoke(question)
-    if not docs:
+
+    # --------------------------------------------------------
+    # LOAD VECTOR DATABASE
+    # --------------------------------------------------------
+
+    vectorstore = get_vectorstore(
+        embed_model
+    )
+
+    if vectorstore is None:
+
         return (
-            "No relevant passages were found in your documents for this question.",
+            "No documents are indexed yet. "
+            "Upload documents and click "
+            "**Index uploaded documents** first.",
             [],
         )
 
-    context = "\n\n---\n\n".join(d.page_content for d in docs)
+
+    # --------------------------------------------------------
+    # SEMANTIC RETRIEVAL
+    # --------------------------------------------------------
+
+    try:
+
+        results = (
+            vectorstore
+            .similarity_search_with_relevance_scores(
+                question,
+                k=k,
+            )
+        )
+
+    except Exception as exc:
+
+        return (
+            f"Retrieval failed: {exc}",
+            [],
+        )
+
+
+    # --------------------------------------------------------
+    # FILTER BY RELEVANCE
+    # --------------------------------------------------------
+
+    filtered_results = []
+
+    for document, score in results:
+
+        score = float(score)
+
+        if score >= score_threshold:
+
+            filtered_results.append(
+                (
+                    document,
+                    score,
+                )
+            )
+
+
+    if not filtered_results:
+
+        return (
+            "I could not find sufficiently relevant "
+            "information in the uploaded documents.",
+            [],
+        )
+
+
+    # --------------------------------------------------------
+    # BUILD CONTEXT + SOURCES
+    # --------------------------------------------------------
+
+    context_parts = []
+
     sources = []
-    seen = set()
-    for d in docs:
-        src = d.metadata.get("source_file") or d.metadata.get("source", "unknown")
-        page = d.metadata.get("page")
-        src_label = f"{src} (page {page + 1})" if isinstance(page, int) else str(src)
-        snippet = d.page_content[:280].replace("\n", " ")
-        key = (src_label, snippet)
-        if key in seen:
-            continue
-        seen.add(key)
-        sources.append(f"{src_label}: {snippet}...")
+
+    for index, (
+        document,
+        score,
+    ) in enumerate(
+        filtered_results,
+        start=1,
+    ):
+
+        # Source filename
+        source_file = (
+            document.metadata.get(
+                "source_file"
+            )
+            or document.metadata.get(
+                "source"
+            )
+            or "Unknown document"
+        )
+
+        # PDF page number
+        page = document.metadata.get(
+            "page"
+        )
+
+        if isinstance(page, int):
+
+            page_number = page + 1
+
+        else:
+
+            page_number = None
+
+
+        # Chunk number
+        chunk_index = document.metadata.get(
+            "chunk_index"
+        )
+
+
+        # ----------------------------------------------------
+        # Human-readable location
+        # ----------------------------------------------------
+
+        location = str(
+            source_file
+        )
+
+        if page_number is not None:
+
+            location += (
+                f", page {page_number}"
+            )
+
+
+        # ----------------------------------------------------
+        # Add to LLM context
+        # ----------------------------------------------------
+
+        context_parts.append(
+            f"""
+[Source {index}]
+Document: {location}
+
+{document.page_content}
+""".strip()
+        )
+
+
+        # ----------------------------------------------------
+        # Source preview for Streamlit
+        # ----------------------------------------------------
+
+        snippet = (
+            document.page_content[
+                :500
+            ]
+            .replace(
+                "\n",
+                " ",
+            )
+            .strip()
+        )
+
+
+        sources.append(
+            {
+                "label": f"Source {index}",
+                "file": str(source_file),
+                "page": page_number,
+                "chunk": chunk_index,
+                "score": score,
+                "snippet": snippet,
+            }
+        )
+
+
+    # --------------------------------------------------------
+    # COMBINE RETRIEVED CONTEXT
+    # --------------------------------------------------------
+
+    context = "\n\n---\n\n".join(
+        context_parts
+    )
+
+
+    # --------------------------------------------------------
+    # CONVERSATION HISTORY
+    # --------------------------------------------------------
+
+    history_text = _history_text(
+        history
+    )
+
+
+    # --------------------------------------------------------
+    # INITIALIZE LOCAL QWEN / OLLAMA
+    # --------------------------------------------------------
 
     llm = ChatOllama(
-        model=chat_model or DEFAULT_CHAT_MODEL,
+        model=(
+            chat_model
+            or DEFAULT_CHAT_MODEL
+        ),
         base_url=ollama_base_url(),
-        temperature=0.2,
+        temperature=temperature,
     )
+
+
+    # --------------------------------------------------------
+    # CREATE PROMPT
+    # --------------------------------------------------------
+
     prompt = ChatPromptTemplate.from_messages(
         [
-            ("system", SYSTEM),
-            ("human", "{question}"),
+            (
+                "system",
+                SYSTEM_PROMPT,
+            ),
+            (
+                "human",
+                "{question}",
+            ),
         ]
     )
-    chain = prompt | llm
-    msg = chain.invoke({"context": context, "question": question})
-    text = msg.content if hasattr(msg, "content") else str(msg)
-    return text.strip(), sources
+
+
+    # --------------------------------------------------------
+    # BUILD LANGCHAIN PIPELINE
+    # --------------------------------------------------------
+
+    chain = (
+        prompt
+        | llm
+    )
+
+
+    # --------------------------------------------------------
+    # GENERATE ANSWER
+    # --------------------------------------------------------
+
+    try:
+
+        message = chain.invoke(
+            {
+                "context": context,
+                "history": history_text,
+                "question": question,
+            }
+        )
+
+    except Exception as exc:
+
+        return (
+            f"LLM generation failed: {exc}",
+            sources,
+        )
+
+
+    # --------------------------------------------------------
+    # EXTRACT TEXT
+    # --------------------------------------------------------
+
+    if hasattr(
+        message,
+        "content",
+    ):
+
+        answer = message.content
+
+    else:
+
+        answer = str(
+            message
+        )
+
+
+    return (
+        answer.strip(),
+        sources,
+    )

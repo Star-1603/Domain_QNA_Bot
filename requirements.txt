@@ -1,8 +1,8 @@
-# RAG + Ollama + local vector store (pinned for stability)
 langchain-core==0.3.79
 langchain-community==0.3.29
 langchain-ollama==0.3.8
 langchain-text-splitters==0.3.11
+langchain-chroma==0.2.6
 chromadb==1.0.20
 streamlit==1.50.0
 pypdf==5.9.0
